@@ -2,110 +2,552 @@
 <html>
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="X-UA-Compatible" content="IE=edge" />
+<title>CodeBoxMonaco</title>
 <style>
-  html, body, #container { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+	html, body, #cbm-container { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+	body { background-color: #ffffff; }
+
+	/* 우클릭 컨텍스트메뉴에서 "Command Palette" 항목을 숨긴다. 메뉴 항목(Menu ActionViewItem)은
+	   .action-label 요소의 aria-label을 액션 label 문자열("Command Palette") 그대로 설정하므로
+	   이 값으로 매칭한다(monaco-editor 0.56.0 번들의 setAriaLabelAttributes 기준으로 확인함).
+	   :has()를 지원하는 브라우저에서는 행(li.action-item) 전체가, 지원하지 않으면 라벨/단축키
+	   텍스트만 대체로 숨겨진다. */
+	.monaco-menu .action-item:has(.action-label[aria-label="Command Palette"]),
+	.monaco-menu .action-item:has(.action-label[data-cbm-original-label="Command Palette"]),
+	.monaco-menu .action-item:has(.action-label[aria-label="명령 팔레트"]),
+	.monaco-menu .action-item:has(> .action-label.separator):has(+ .action-item .action-label[aria-label="명령 팔레트"]),
+	.monaco-menu .action-item:has(> .action-label.separator):has(+ .action-item .action-label[aria-label="Command Palette"]) {
+		display: none !important;
+	}
+	.monaco-menu .action-label[aria-label="Command Palette"],
+	.monaco-menu .action-label[data-cbm-original-label="Command Palette"],
+	.monaco-menu .action-label[aria-label="Command Palette"] ~ .keybinding,
+	.monaco-menu .action-label[data-cbm-original-label="Command Palette"] ~ .keybinding {
+		display: none !important;
+	}
 </style>
 </head>
 <body>
-<div id="container"></div>
+<div id="cbm-container"></div>
+
+<script>
+	// Monaco의 워커(json/css/html/ts 등)는 file:// 환경에서 생성이 불가능하므로
+	// 아무 동작도 하지 않는 더미 워커로 대체한다. (편집/구문강조는 워커 없이도 정상 동작함)
+	self.MonacoEnvironment = {
+		getWorker: function (moduleId, label) {
+			return {
+				postMessage: function () { },
+				terminate: function () { },
+				addEventListener: function () { },
+				removeEventListener: function () { }
+			};
+		}
+	};
+</script>
+<!-- ko.js는 전역 NLS 메시지 테이블만 설정하므로 AMD 로더보다 먼저 동기적으로 로드한다. -->
+<script src="vs/nls/lang/ko.js"></script>
 <script src="vs/loader.js"></script>
 <script>
-  // postWebViewMessage - Uno docs' cross-platform WebView2 JS->C# bridge helper (Windows/Android/iOS/macOS/WASM).
-  function postWebViewMessage(message) {
-    try {
-      if (window.hasOwnProperty("chrome") && typeof chrome.webview !== "undefined") {
-        chrome.webview.postMessage(message);
-      } else if (window.hasOwnProperty("unoWebView")) {
-        unoWebView.postMessage(JSON.stringify(message));
-      } else if (window.hasOwnProperty("webkit") && typeof webkit.messageHandlers !== "undefined") {
-        webkit.messageHandlers.unoWebView.postMessage(JSON.stringify(message));
-      }
-    } catch (ex) {
-      console.error("postWebViewMessage failed", ex);
-    }
-  }
+(function () {
+	"use strict";
 
-  var editor = null;
-  var knownClasses = {};
-  var suppressChangeNotify = false;
-  var changeTimer = null;
+	var editor = null;
+	var model = null;
+	var oldDecorationIds = [];
+	var styleInjectedClasses = {};
+	var dynamicStyleEl = null;
+	var lastText = "";
+	var isApplyingRemoteText = false;
 
-  // kind: "fg" (text color) | "underline" | "strike" | "hilight" (background).
-  // Mirrors CodeBox.cs's overlay drawing (DrawLineColoredText/DrawRangeLines/DrawRangeBackgrounds) - each
-  // decoration range keeps the source Decoration's own Brush color rather than a fixed style color.
-  function ensureClass(kind, hex) {
-    var cls = "mc-" + kind + "-" + hex.replace("#", "");
-    if (!knownClasses[cls]) {
-      var rule;
-      if (kind === "fg") rule = "color:" + hex + " !important;";
-      else if (kind === "underline") rule = "text-decoration: underline; text-decoration-color:" + hex + ";";
-      else if (kind === "strike") rule = "text-decoration: line-through; text-decoration-color:" + hex + ";";
-      else if (kind === "hilight") rule = "background-color:" + hex + "59;"; // ~35% alpha suffix
-      var style = document.createElement("style");
-      style.innerHTML = "." + cls + " {" + rule + "}";
-      document.head.appendChild(style);
-      knownClasses[cls] = true;
-    }
-    return cls;
-  }
+	// 한글 IME 조합(composition) 중인지 여부와, 조합이 끝나면 적용할 보류분.
+	//
+	// Monaco는 한글을 조합하는 동안에도 조합 중인 글자를 모델에 그대로 반영하기 때문에
+	// onDidChangeModelContent가 자모 단위로 계속 발생하고, 그때마다 C#(CodeBoxMonaco.Bridge_OnTextChanged)이
+	// ApplyDecorations를 되쏘아서 applyDecorations -> deltaDecorations가 조합 도중에 실행된다.
+	// 조합 중에 뷰 라인을 통째로 갈아끼우면 숨김 textarea가 붙들고 있던 조합 상태가 끊겨서 글자가 깨지거나
+	// 조합이 취소되고 영문만 들어간 것처럼 보인다(사용자에게는 '한영 전환이 안 된다'로 보고됨).
+	// 그래서 조합 중에는 마지막 요청만 남겨두고 미뤘다가 조합이 끝난 뒤 한 번만 적용한다.
+	var isComposing = false;
+	var pendingText = null;              //보류된 setText 인자 (null이면 보류분 없음)
+	var pendingDecorationsJson = null;   //보류된 applyDecorations 인자 (null이면 보류분 없음)
 
-  window.setEditorText = function (text) {
-    if (!editor) return;
-    suppressChangeNotify = true;
-    editor.setValue(text || "");
-    suppressChangeNotify = false;
-  };
+	// Monaco의 한국어 NLS 번들은 이 file:// 호스트에서 에디터 초기화를 멈추게 하므로,
+	// 우클릭 메뉴가 열릴 때 표시되는 액션 이름만 안전하게 한국어로 바꾼다.
+	var contextMenuLabelsKo = {
+		"Command Palette": "명령 팔레트",
+		"Change All Occurrences": "모든 항목 변경",
+		"Undo": "실행 취소",
+		"Redo": "다시 실행",
+		"Cut": "잘라내기",
+		"Copy": "복사",
+		"Paste": "붙여넣기",
+		"Select All": "모두 선택"
+	};
 
-  window.getEditorText = function () {
-    return editor ? editor.getValue() : "";
-  };
+	function translateContextMenuLabels () {
+		var labels = document.querySelectorAll(".monaco-menu .action-label");
+		for (var i = 0; i < labels.length; i++) {
+			var label = labels[i];
+			// Monaco 버전에 따라 aria-label이 없거나 액션 ID가 들어갈 수 있으므로,
+			// 화면에 표시되는 텍스트도 최종 식별값으로 사용한다.
+			var visibleText = label.textContent.trim();
+			var original = label.getAttribute("data-cbm-original-label") || label.getAttribute("aria-label") || visibleText;
+			var translated = contextMenuLabelsKo[original] || contextMenuLabelsKo[visibleText];
+			if (!contextMenuLabelsKo[original] && translated) original = visibleText;
+			if (!translated) continue;
 
-  window.setEditorLanguage = function (languageId) {
-    if (!editor) return;
-    monaco.editor.setModelLanguage(editor.getModel(), languageId || "plaintext");
-  };
+			label.setAttribute("data-cbm-original-label", original);
+			label.setAttribute("aria-label", translated);
+			if (label.textContent !== translated) label.textContent = translated;
+		}
+	}
 
-  window.setEditorFontSize = function (size) {
-    if (!editor) return;
-    editor.updateOptions({ fontSize: size });
-  };
+	function observeContextMenus () {
+		var observer = new MutationObserver(function () {
+			translateContextMenuLabels();
+		});
+		observer.observe(document.body, { childList: true, subtree: true });
+		translateContextMenuLabels();
+	}
 
-  // ranges: [{start,end,kind,color}] with start/end as flat character offsets (converted via model.getPositionAt).
-  window.applyDecorations = function (ranges) {
-    if (!editor) return;
-    var model = editor.getModel();
-    if (!model) return;
-    var decorations = ranges.map(function (r) {
-      var startPos = model.getPositionAt(r.start);
-      var endPos = model.getPositionAt(r.end);
-      return {
-        range: new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column),
-        options: { inlineClassName: ensureClass(r.kind, r.color) }
-      };
-    });
-    window._mcDecorationIds = editor.deltaDecorations(window._mcDecorationIds || [], decorations);
-  };
+	// postWebViewMessage - Uno 문서의 크로스플랫폼 WebView2 JS->C# 브릿지 헬퍼(Windows/WASM/모바일 공통).
+	// 원본(WPF)은 CefSharp JavascriptObjectRepository로 등록한 SmartMakerMonaco 객체를 직접 호출했다.
+	function post (message) {
+		try {
+			if (window.hasOwnProperty("chrome") && typeof chrome.webview !== "undefined") {
+				chrome.webview.postMessage(message);
+			} else if (window.hasOwnProperty("unoWebView")) {
+				unoWebView.postMessage(JSON.stringify(message));
+			} else if (window.hasOwnProperty("webkit") && typeof webkit.messageHandlers !== "undefined") {
+				webkit.messageHandlers.unoWebView.postMessage(JSON.stringify(message));
+			} else {
+				//Uno WASM(iframe)의 WebView2는 JS->C# 메시지를 전달하지 않는다. 큐에 쌓아 두면 C#이 주기적으로 가져간다.
+				(window.__cbmQueue = window.__cbmQueue || []).push(message);
+			}
+		} catch (ex) {
+			console.error("post failed", ex);
+		}
+	}
 
-  require.config({ paths: { vs: "./vs" } });
-  require(["vs/editor/editor.main"], function () {
-    editor = monaco.editor.create(document.getElementById("container"), {
-      value: "",
-      language: "plaintext",
-      automaticLayout: true,
-      theme: "vs",
-      fontSize: 14
-    });
+	function ensureStyleElement () {
+		if (null === dynamicStyleEl) {
+			dynamicStyleEl = document.createElement("style");
+			dynamicStyleEl.id = "cbm-dynamic-styles";
+			document.head.appendChild(dynamicStyleEl);
+		}
+		return dynamicStyleEl;
+	}
 
-    editor.onDidChangeModelContent(function () {
-      if (suppressChangeNotify) return;
-      if (changeTimer) clearTimeout(changeTimer);
-      changeTimer = setTimeout(function () {
-        postWebViewMessage({ type: "textChanged", text: editor.getValue() });
-      }, 150);
-    });
+	function ensureStyleClass (className, cssBody) {
+		if (true === styleInjectedClasses[className]) return;
+		styleInjectedClasses[className] = true;
+		ensureStyleElement().appendChild(document.createTextNode("." + className + " { " + cssBody + " }\n"));
+	}
 
-    postWebViewMessage({ type: "ready" });
-  });
+	function hashString (str) {
+		var hash = 0;
+		for (var i = 0; i < str.length; i++) {
+			hash = ((hash << 5) - hash) + str.charCodeAt(i);
+			hash |= 0;
+		}
+		return (hash >>> 0).toString(36);
+	}
+
+	// setText의 실제 구현. 조합 중 보류분을 나중에 적용할 때도 같은 경로를 타야 하므로 API에서 분리해둔다.
+	function setTextCore (text) {
+		if (null === editor) return;
+		isApplyingRemoteText = true;
+		var pos = editor.getPosition();
+		model.setValue(text || "");
+		lastText = model.getValue();
+		if (null !== pos) editor.setPosition(pos);
+		isApplyingRemoteText = false;
+	}
+
+	// applyDecorations의 실제 구현. 조합 중 보류분을 나중에 적용할 때도 같은 경로를 타야 하므로
+	// API에서 분리해둔다.
+	// decorationsJson : '[{"type":"TextColor|Hilight|Underline|Strikethrough","color":"#rrggbb","ranges":[{"start":0,"length":5}]}]'
+	function applyDecorationsCore (decorationsJson) {
+		if (null === editor || null === model) return;
+		var groups = JSON.parse(decorationsJson || "[]");
+		var decorations = [];
+
+		for (var i = 0; i < groups.length; i++) {
+			var g = groups[i];
+			var className = "cbm-dec-" + hashString(g.type + "|" + g.color);
+
+			switch (g.type) {
+				case "TextColor":
+					ensureStyleClass(className, "color: " + g.color + " !important;");
+					break;
+				case "Hilight":
+					ensureStyleClass(className, "background-color: " + g.color + ";");
+					break;
+				case "Underline":
+					ensureStyleClass(className, "text-decoration: underline; text-decoration-color: " + g.color + ";");
+					break;
+				case "Strikethrough":
+					ensureStyleClass(className, "text-decoration: line-through; text-decoration-color: " + g.color + ";");
+					break;
+				default:
+					continue;
+			}
+
+			for (var j = 0; j < g.ranges.length; j++) {
+				var r = g.ranges[j];
+				var startPos = model.getPositionAt(r.start);
+				var endPos = model.getPositionAt(r.start + r.length);
+
+				decorations.push({
+					range: new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column),
+					options: { inlineClassName: className }
+				});
+			}
+		}
+
+		oldDecorationIds = editor.deltaDecorations(oldDecorationIds, decorations);
+	}
+
+	// ----- 키 가로채기 -----
+	// C#(CodeEditTextBoxMonaco)이 setInterceptKeys로 넘겨준 키 조합이 눌리면 Monaco 기본 동작을 막고
+	// C#에 keyDown 메시지로 통지한다. 형식 : "Tab", "F1", "F3", "Ctrl+F", "Ctrl+H", "Shift+Tab" ...
+	var interceptKeys = {};
+
+	function keyName (e) {
+		var k = e.browserEvent.key;
+		if (1 === k.length) k = k.toUpperCase();
+		var s = "";
+		if (e.ctrlKey || e.metaKey) s += "Ctrl+";
+		if (e.shiftKey) s += "Shift+";
+		if (e.altKey) s += "Alt+";
+		return s + k;
+	}
+
+	// ----- 붙여넣기 정규화 -----
+	// 원본(WPF) Ctrl+V 처리와 동일한 치환. 탭 -> 공백 8칸, 스마트 따옴표 -> 직선 따옴표, 제로폭 문자 -> 공백,
+	// HTML 클립보드(웹에서 복사)인 경우 줄바꿈 2개 -> 1개.
+	// (원본의 "AtomName" 사용자 정의 클립보드 포맷은 브라우저 클립보드에 존재하지 않아 이식하지 않았다)
+	var normalizePaste = false;
+	var STRING_TAB = "        ";
+
+	function normalizePasteText (text, isHtml) {
+		text = text.replace(/\t/g, STRING_TAB);
+		text = text.replace(/\u201C/g, '"').replace(/\u201D/g, '"');
+		text = text.replace(/\uFEFF/g, " ").replace(/\u200B/g, " ");
+		if (isHtml) text = text.replace(/\r\n\r\n/g, "\r\n").replace(/\n\n/g, "\n");
+		return text;
+	}
+
+	// 조합이 끝났을 때 밀어둔 작업을 처리한다. C#이 호출한 순서(setText -> applyDecorations)를 그대로
+	// 지켜야 한다. 데코레이션의 문자 오프셋은 그 시점의 텍스트를 기준으로 계산된 값이기 때문이다.
+	function flushPending () {
+		if (null !== pendingText) {
+			var text = pendingText;
+			pendingText = null;
+			setTextCore(text);
+		}
+
+		if (null !== pendingDecorationsJson) {
+			var json = pendingDecorationsJson;
+			pendingDecorationsJson = null;
+			applyDecorationsCore(json);
+		}
+	}
+
+	//region | C# -> JS API |
+	window.CodeBoxMonacoApi = {
+
+		setText: function (text) {
+			if (null === editor) return;
+			//조합 중이면 마지막 요청만 남겨뒀다가 조합이 끝난 뒤 적용한다. (isComposing 선언부 주석 참고)
+			if (true === isComposing) { pendingText = (text || ""); return; }
+			setTextCore(text);
+		},
+
+		getText: function () {
+			return null === model ? "" : model.getValue();
+		},
+
+		insertTextAtCaret: function (text) {
+			if (null === editor) return;
+			var sel = editor.getSelection();
+			editor.executeEdits("CodeBoxMonaco", [{ range: sel, text: text || "", forceMoveMarkers: true }]);
+		},
+
+		// WPF TextBox의 IsUndoEnabled=false/true 토글로 실행취소 기록을 비우던 것과 동일한 목적.
+		// 모델을 새로 만들어서 교체하면 실행취소 기록도 함께 초기화된다.
+		resetModel: function () {
+			if (null === editor || null === model) return;
+			var value = model.getValue();
+			var languageId = model.getLanguageId();
+			var oldModel = model;
+
+			model = monaco.editor.createModel(value, languageId);
+			editor.setModel(model);
+			oldModel.dispose();
+
+			lastText = value;
+		},
+
+		setLanguage: function (languageId) {
+			if (null === model) return;
+			monaco.editor.setModelLanguage(model, languageId || "plaintext");
+		},
+
+		setTheme: function (themeName) {
+			monaco.editor.setTheme(themeName);
+		},
+
+		defineTheme: function (themeName, themeJson) {
+			monaco.editor.defineTheme(themeName, JSON.parse(themeJson));
+		},
+
+		setReadOnly: function (flag) {
+			if (null === editor) return;
+			editor.updateOptions({ readOnly: !!flag });
+		},
+
+		setFontSize: function (px) {
+			if (null === editor) return;
+			editor.updateOptions({ fontSize: px });
+		},
+
+		setFontFamily: function (name) {
+			if (null === editor) return;
+			// 패밀리 이름 하나만 오면(따옴표/쉼표 없음) 따옴표로 감싸고 대체 글꼴을 붙인다.
+				var family = (-1 < name.indexOf(",") || -1 < name.indexOf("'") || -1 < name.indexOf('"')) ? name : "'" + name + "', Consolas, monospace";
+				editor.updateOptions({ fontFamily: family });
+		},
+
+		setLineNumbers: function (flag) {
+			if (null === editor) return;
+			editor.updateOptions({ lineNumbers: flag ? "on" : "off" });
+		},
+
+		setStartingLineNumber: function (n) {
+			if (null === editor) return;
+			var start = n | 0;
+			editor.updateOptions({
+				lineNumbers: function (originalLineNumber) {
+					return String(originalLineNumber + start - 1);
+				}
+			});
+		},
+
+		setInterceptKeys: function (keysJson) {
+			interceptKeys = {};
+			var list = JSON.parse(keysJson || "[]");
+			for (var i = 0; i < list.length; i++) interceptKeys[list[i]] = true;
+		},
+
+		setNormalizePaste: function (flag) {
+			normalizePaste = !!flag;
+		},
+
+		setWordWrap: function (flag) {
+			if (null === editor) return;
+			editor.updateOptions({ wordWrap: flag ? "on" : "off" });
+		},
+
+		setMinimap: function (flag) {
+			if (null === editor) return;
+			editor.updateOptions({ minimap: { enabled: !!flag } });
+		},
+
+		setLineNumberMarginWidth: function (chars) {
+			if (null === editor) return;
+			editor.updateOptions({ lineNumbersMinChars: chars });
+		},
+
+		setShowSeparator: function (flag) {
+			if (null === editor) return;
+			editor.updateOptions({ renderLineHighlight: flag ? "line" : "none" });
+		},
+
+		revealLine: function (lineNumber) {
+			if (null === editor) return;
+			editor.revealLineInCenterIfOutsideViewport(lineNumber);
+		},
+
+		focusEditor: function () {
+			if (null === editor) return;
+			editor.focus();
+		},
+
+		getLineCount: function () {
+			return null === model ? 0 : model.getLineCount();
+		},
+
+		getLineText: function (lineNumber) {
+			if (null === model) return "";
+			if (lineNumber < 1 || lineNumber > model.getLineCount()) return "";
+			return model.getLineContent(lineNumber);
+		},
+
+		setCaretOffset: function (offset) {
+			if (null === editor || null === model) return;
+			var pos = model.getPositionAt(offset);
+			editor.setPosition(pos);
+		},
+
+		setSelectionRange: function (startOffset, length) {
+			if (null === editor || null === model) return;
+			var startPos = model.getPositionAt(startOffset);
+			var endPos = model.getPositionAt(startOffset + length);
+			editor.setSelection(new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column));
+		},
+
+		// decorationsJson : '[{"type":"TextColor|Hilight|Underline|Strikethrough","color":"#rrggbb","ranges":[{"start":0,"length":5}]}]'
+		applyDecorations: function (decorationsJson) {
+			if (null === editor || null === model) return;
+			//조합 중이면 마지막 요청만 남겨뒀다가 조합이 끝난 뒤 적용한다. (isComposing 선언부 주석 참고)
+			if (true === isComposing) { pendingDecorationsJson = (decorationsJson || "[]"); return; }
+			applyDecorationsCore(decorationsJson);
+		},
+
+		layout: function () {
+			if (null !== editor) editor.layout();
+		},
+
+		dispose: function () {
+			if (null !== editor) {
+				editor.dispose();
+				editor = null;
+				model = null;
+			}
+		}
+	};
+	//endregion
+
+	// ko.js를 먼저 로드해 전역 NLS 메시지 테이블을 준비한다. availableLanguages 설정을 함께
+	// 사용하면 file:// 환경에서 AMD 로더가 완료되지 않는 문제가 있어 설정하지 않는다.
+	require.config({ paths: { vs: "vs" } });
+
+	require(["vs/editor/editor.main"], function () {
+		observeContextMenus();
+
+		editor = monaco.editor.create(document.getElementById("cbm-container"), {
+			value: "",
+			language: "plaintext",
+			automaticLayout: true,
+			// 우클릭 컨텍스트메뉴가 shadow DOM 안에 그려지면 이 문서의 CSS/querySelectorAll이 닿지 않아
+			// "Command Palette" 숨김과 라벨 번역이 모두 무력화된다. 끄면 메뉴가 일반 DOM에 그려진다.
+			useShadowDOM: false,
+			minimap: { enabled: false },
+			renderLineHighlight: "line",
+			scrollBeyondLastLine: false,
+			fontFamily: "Consolas, '맑은 고딕', monospace",
+			fontSize: 14,
+			// 자동완성(입력 중 팝업으로 뜨는 단어기반 제안 등) 전부 비활성화 - 모든 구문강조/입력지원은
+			// ScriptParser 및 별도 도움말(F1) 기능으로만 처리하고 Monaco 자체 자동완성은 사용하지 않음
+			quickSuggestions: false,
+			suggestOnTriggerCharacters: false,
+			wordBasedSuggestions: "off",
+			parameterHints: { enabled: false },
+			tabCompletion: "off"
+		});
+
+		// "Command Palette"(editor.action.quickCommand) 항목은 index.html 상단 <style>의 CSS로
+		// 컨텍스트메뉴에서 숨긴다(같은 id로 editor.addAction을 재등록해서 덮어쓰려는 시도는 실제로는
+		// 아무 효과가 없었음 - addAction은 "에디터ID:원래id" 형식의 별도 네임스페이스 명령을 새로 등록할
+		// 뿐이라 기본 제공 액션의 컨텍스트메뉴/키바인딩 등록에는 전혀 영향을 주지 못한다).
+		//
+		// F1 키바인딩은 별개로 여기서 직접 제거해야 한다. F1은 CodeEditTextBoxMonaco 쪽에서 이미 자체
+		// 도움말 팝업(OnShowHelpPopup)으로 쓰고 있는데, 지우지 않으면 Monaco 기본 Command Palette(F1)도
+		// 같이 열렸다가 도움말 팝업이 포커스를 뺏어가면서 바로 닫혀 "빠르게 나타났다 사라지는" 것처럼
+		// 보였다. "-" 로 시작하는 명령 id로 addDynamicKeybinding을 호출하는 것이 Monaco에서 기본
+		// 키바인딩을 제거하는 공식적인 방법이다(내부 KeybindingResolver.handleRemovals 참고).
+		// Ctrl+F/Ctrl+H도 Command Palette(F1)와 같은 이유로 Monaco 자체 Find/Replace 위젯 대신
+		// CodeEditTextBoxMonaco의 자체 찾기/바꾸기(OnFind/OnReplace)만 쓰도록 기본 키바인딩을 제거한다.
+		if (editor._standaloneKeybindingService) {
+			editor._standaloneKeybindingService.addDynamicKeybinding("-editor.action.quickCommand", monaco.KeyCode.F1, function () { });
+			editor._standaloneKeybindingService.addDynamicKeybinding("-actions.find", monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyF, function () { });
+			editor._standaloneKeybindingService.addDynamicKeybinding("-editor.action.startFindReplaceAction", monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyH, function () { });
+		}
+
+		model = editor.getModel();
+
+		editor.onDidChangeModelContent(function () {
+			var text = model.getValue();
+			if (text === lastText) return;
+			lastText = text;
+			if (false === isApplyingRemoteText) {
+				post({ type: "textChanged", text: text });
+			}
+		});
+
+		editor.onKeyDown(function (e) {
+			var name = keyName(e);
+			if (true === interceptKeys[name]) {
+				e.preventDefault();
+				e.stopPropagation();
+				post({ type: "keyDown", key: name });
+			}
+		});
+
+		// 붙여넣기: 캡처 단계에서 가로채 텍스트를 정규화한 뒤 직접 삽입한다.
+		document.getElementById("cbm-container").addEventListener("paste", function (ev) {
+			if (false === normalizePaste || null === editor) return;
+			var cd = ev.clipboardData;
+			if (!cd) return;
+			var text = cd.getData("text/plain");
+			if (!text) return;
+			var isHtml = cd.types && -1 < Array.prototype.indexOf.call(cd.types, "text/html");
+			ev.preventDefault();
+			ev.stopPropagation();
+			editor.executeEdits("CodeBoxMonaco", [{ range: editor.getSelection(), text: normalizePasteText(text, isHtml), forceMoveMarkers: true }]);
+			editor.revealPosition(editor.getPosition());
+		}, true);
+
+		editor.onDidFocusEditorText(function () {
+			post({ type: "gotFocus" });
+		});
+
+		editor.onDidBlurEditorText(function () {
+			//조합 도중에 포커스를 잃으면 onDidCompositionEnd가 오지 않을 수 있다. 보류해둔 setText/
+			//applyDecorations가 영영 적용되지 않은 채로 남지 않도록 여기서도 조합 상태를 풀고 밀어낸다.
+			isComposing = false;
+			flushPending();
+
+			post({ type: "lostFocus" });
+		});
+
+		// 한글 조합 중에는 setText/applyDecorations를 적용하지 않고 미뤄둔다. (isComposing 선언부 주석 참고)
+		editor.onDidCompositionStart(function () {
+			isComposing = true;
+		});
+
+		editor.onDidCompositionEnd(function () {
+			isComposing = false;
+			flushPending();
+		});
+
+		editor.onDidChangeCursorPosition(function (e) {
+			if (null === model) return;
+			var offset = model.getOffsetAt(e.position);
+			// x,y : 에디터 영역 안 캐럿의 픽셀 좌표(줄 상단 기준). 도움말/자동완성 팝업 위치 지정용.
+			var vp = editor.getScrolledVisiblePosition(e.position);
+			post({ type: "caretChanged", offset: offset, line: e.position.lineNumber, column: e.position.column,
+				x: null === vp ? -1 : vp.left, y: null === vp ? -1 : vp.top, lineHeight: editor.getOption(monaco.editor.EditorOption.lineHeight) });
+		});
+
+		editor.onDidChangeCursorSelection(function (e) {
+			if (null === model) return;
+			var startOffset = model.getOffsetAt(e.selection.getStartPosition());
+			var endOffset = model.getOffsetAt(e.selection.getEndPosition());
+			post({ type: "selectionChanged", start: startOffset, length: endOffset - startOffset });
+		});
+
+		editor.onDidScrollChange(function () {
+			var ranges = editor.getVisibleRanges();
+			if (0 === ranges.length) return;
+			post({ type: "scrollChanged", first: ranges[0].startLineNumber, last: ranges[ranges.length - 1].endLineNumber });
+		});
+
+		post({ type: "loadingComplete" });
+	});
+})();
 </script>
 </body>
 </html>
