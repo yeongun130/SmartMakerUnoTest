@@ -9,22 +9,22 @@
   "scope": "./",
   "icons": [
     {
-      "src": "package_bf551e49f7dc2fb30a096d5fa8f9d5ae7e331970/icon-16.png",
+      "src": "package_fa1d1fb8d1bc50dc13b98bcfe78e0a8a82e1cb09/icon-16.png",
       "sizes": "16x16",
       "type": "image/png"
     },
     {
-      "src": "package_bf551e49f7dc2fb30a096d5fa8f9d5ae7e331970/icon-32.png",
+      "src": "package_fa1d1fb8d1bc50dc13b98bcfe78e0a8a82e1cb09/icon-32.png",
       "sizes": "32x32",
       "type": "image/png"
     },
     {
-      "src": "package_bf551e49f7dc2fb30a096d5fa8f9d5ae7e331970/icon-128.png",
+      "src": "package_fa1d1fb8d1bc50dc13b98bcfe78e0a8a82e1cb09/icon-128.png",
       "sizes": "128x128",
       "type": "image/png"
     },
     {
-      "src": "package_bf551e49f7dc2fb30a096d5fa8f9d5ae7e331970/icon-512.png",
+      "src": "package_fa1d1fb8d1bc50dc13b98bcfe78e0a8a82e1cb09/icon-512.png",
       "sizes": "512x512",
       "type": "image/png"
     }

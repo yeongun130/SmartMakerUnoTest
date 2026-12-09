@@ -1,4 +1,4 @@
-﻿import { config as unoConfig } from "/SmartMakerUnoTest/package_bf551e49f7dc2fb30a096d5fa8f9d5ae7e331970/uno-config.js";
+﻿import { config as unoConfig } from "/SmartMakerUnoTest/package_fa1d1fb8d1bc50dc13b98bcfe78e0a8a82e1cb09/uno-config.js";
 
 const MAX_CACHE_CONCURRENCY = 10;
 
@@ -72,7 +72,7 @@ if (unoConfig.environmentVariables["UNO_BOOTSTRAP_DEBUGGER_ENABLED"] !== "True")
     self.addEventListener('install', function (e) {
         console.debug('[ServiceWorker] Installing offline worker');
         e.waitUntil(
-            caches.open('5a7c8b24-27a4-4bdf-b6c2-3185258a2ed4').then(async function (cache) {
+            caches.open('a8f7dd03-f331-4623-963e-890f3e8e51f2').then(async function (cache) {
                 console.debug('[ServiceWorker] Caching app binaries and content');
 
                 await cacheFilesWithConcurrency(cache, unoConfig.offline_files, MAX_CACHE_CONCURRENCY);
@@ -150,7 +150,7 @@ if (unoConfig.environmentVariables["UNO_BOOTSTRAP_DEBUGGER_ENABLED"] !== "True")
             caches.keys().then(function (cacheNames) {
                 return Promise.all(
                     cacheNames.filter(function (cacheName) {
-                        return cacheName !== '5a7c8b24-27a4-4bdf-b6c2-3185258a2ed4';
+                        return cacheName !== 'a8f7dd03-f331-4623-963e-890f3e8e51f2';
                     }).map(function (cacheName) {
                         console.debug('[ServiceWorker] Deleting old cache:', cacheName);
                         return caches.delete(cacheName);
